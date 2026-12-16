@@ -459,10 +459,8 @@ pub async fn ensure_slot_inference_runtime(
                 "engine": "codex"
             });
         }
-        if vm2_hostports::host::node_id(vm).is_none() {
-            if let Some(res) = host.ensure_codex_kernel(vm, routing).await {
-                return res;
-            }
+        if let Some(res) = host.ensure_codex_kernel(vm, routing).await {
+            return res;
         }
         return json!({
             "ok": true,

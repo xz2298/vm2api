@@ -1210,13 +1210,24 @@ fn ensure_slot_code(
     display_name: Option<&str>,
     created_at: Option<&str>,
 ) -> Option<vm2_slot::slot_code::SlotIdentity> {
+    ensure_slot_code_for_provider(store, vm_id, "anthropic", email, display_name, created_at)
+}
+
+fn ensure_slot_code_for_provider(
+    store: &vm2_store::Store,
+    vm_id: &str,
+    provider: &str,
+    email: Option<&str>,
+    display_name: Option<&str>,
+    created_at: Option<&str>,
+) -> Option<vm2_slot::slot_code::SlotIdentity> {
     let _g = REGISTRY_LOCK.lock();
     let mut repo = PgSlotRegistry {
         store: store.clone(),
     };
     let args = vm2_slot::slot_code::EnsureSlot {
         raw_id: Some(vm_id.to_owned()),
-        provider: "anthropic".into(),
+        provider: provider.to_owned(),
         email: email.map(str::to_owned),
         display_name: display_name.map(str::to_owned),
         created_at: created_at.map(str::to_owned),
@@ -1654,6 +1665,7 @@ impl P6Runtime {
             rest,
         };
         let store_e = i.store.clone();
+        let store_ep = i.store.clone();
         let proxies_c = i.slots.proxies.clone();
         let proxies_local = i.slots.proxies.clone();
         let cluster_pf = i.slots.cluster.clone();
@@ -1670,6 +1682,12 @@ impl P6Runtime {
                 ensure_slot_code(&store_e, id, None, display, Some(created))
                     .map(|r| (r.slot_code, r.slot_seq as f64))
             }),
+            ensure_slot_provider: Some(Arc::new(
+                move |id: &str, provider: &str, display: Option<&str>, created: &str| {
+                    ensure_slot_code_for_provider(&store_ep, id, provider, None, display, Some(created))
+                        .map(|r| (r.slot_code, r.slot_seq as f64))
+                },
+            )),
             proxy_row: Arc::new(move |proxy_id: &str| {
                 PoolProxies(proxies_c.clone())
                     .row(proxy_id)

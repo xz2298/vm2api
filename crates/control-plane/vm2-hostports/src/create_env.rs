@@ -269,6 +269,9 @@ fn rand_bytes4() -> [u8; 4] {
 /// `slotRegistry.ensureSlot(id, displayName, createdAt)` → `(slot_code, slot_seq)`.
 pub type EnsureSlotFn =
     Arc<dyn Fn(&str, Option<&str>, &str) -> Option<(String, f64)> + Send + Sync>;
+/// `slotRegistry.ensureSlot({ rawId, provider, displayName, createdAt })` → `(slot_code, slot_seq)`.
+pub type EnsureSlotProviderFn =
+    Arc<dyn Fn(&str, &str, Option<&str>, &str) -> Option<(String, f64)> + Send + Sync>;
 /// A pool row by id (snapshot view).
 pub type ProxyRowFn = Arc<dyn Fn(&str) -> Option<Value> + Send + Sync>;
 /// Remote node placement preflight (`preflightNode(nodeId, { kernel, runtime })`).
@@ -292,6 +295,8 @@ pub struct HostCreateEnv {
     pub package: Arc<vm2_crag::package::FsPackageTrust>,
     /// `slotRegistry.ensureSlot(...)` → `(slot_code, slot_seq)` (vm2-store slot identities).
     pub ensure_slot: EnsureSlotFn,
+    /// Optional provider-aware variant (`openai` vs `anthropic`).
+    pub ensure_slot_provider: Option<EnsureSlotProviderFn>,
     /// Pool row of a picked exit (`proxyPool.snapshot().proxies` view with
     /// `bound_claude_count` / `bind_limit` / `blocked_reason`).
     pub proxy_row: ProxyRowFn,
@@ -426,6 +431,20 @@ impl CreateEnv for HostCreateEnv {
         created_at: &str,
     ) -> Option<(String, f64)> {
         (self.ensure_slot)(id, display_name, created_at)
+    }
+
+    fn ensure_slot_with_provider(
+        &self,
+        id: &str,
+        provider: &str,
+        display_name: Option<&str>,
+        created_at: &str,
+    ) -> Option<(String, f64)> {
+        if let Some(ref f) = self.ensure_slot_provider {
+            f(id, provider, display_name, created_at)
+        } else {
+            (self.ensure_slot)(id, display_name, created_at)
+        }
     }
 
     /// The picked-exit check of the create route (panel-routes.mjs:9112-9130).

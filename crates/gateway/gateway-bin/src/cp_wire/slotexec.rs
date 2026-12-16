@@ -474,11 +474,9 @@ impl EngineSlotRuntime {
                 json!({ "ok": true, "skipped": true, "reason": "eager_start_off" })
             }
         } else if vm2_slot::kind::is_codex_vm(&js) {
-            if vm2_hostports::host::node_id(vm).is_none() {
-                ensure_codex_via_supervisor(&host.codex_supervisor, vm, &routing).await
-            } else {
-                json!({ "ok": true, "skipped": true, "reason": "engine_not_rust", "engine": null })
-            }
+            // Codex kernel runs on the control plane for both local and remote slots
+            // (placement.mjs:66-68); the remote container holds identity & slot network.
+            ensure_codex_via_supervisor(&host.codex_supervisor, vm, &routing).await
         } else if !has_schedulable_credential(&self.project_root, vm) {
             json!({ "ok": true, "skipped": true, "reason": "no_credential", "engine": "rust" })
         } else {
@@ -546,6 +544,17 @@ impl EngineSlotRuntime {
                 }
                 return self.attach_inference(host, &v, boot, false, &attach).await;
             }
+            let js_desired = from_serde(&desired);
+            if vm2_slot::kind::is_codex_vm(&js_desired)
+                && vm2_slot::kind::runtime_kind(&js_desired) == vm2_slot::kind::RuntimeKind::Host
+            {
+                let boot = json!({
+                    "ok": true,
+                    "action": "host",
+                    "runtime": { "type": "host" },
+                });
+                return self.attach_inference(host, &v, boot, false, &attach).await;
+            }
             let boot = local
                 .start_with(&mut v, opts.recreate, opts.use_installed_crag)
                 .await;
@@ -601,6 +610,17 @@ impl SlotRuntime for EngineSlotRuntime {
                 }
             }
             let js = JsValue::Object(vm.clone());
+            if vm2_slot::kind::is_codex_vm(&js)
+                && vm2_slot::kind::runtime_kind(&js) == vm2_slot::kind::RuntimeKind::Host
+            {
+                return Halt {
+                    ok: true,
+                    error: None,
+                    action: "stopped".into(),
+                    runtime: None,
+                    public_view: None,
+                };
+            }
             match vm2_slot::teardown::stop_slot(self.engine.as_ref(), &js).await {
                 Ok(o) => Halt {
                     ok: true,

@@ -317,6 +317,17 @@ impl CreateEnv for IdentityCreateEnv {
         self.host.ensure_slot(id, display_name, created_at)
     }
 
+    fn ensure_slot_with_provider(
+        &self,
+        id: &str,
+        provider: &str,
+        display_name: Option<&str>,
+        created_at: &str,
+    ) -> Option<(String, f64)> {
+        self.host
+            .ensure_slot_with_provider(id, provider, display_name, created_at)
+    }
+
     fn picked_proxy_state(&self, proxy_id: &str, owner: Option<&str>, role: &str) -> Option<bool> {
         self.host.picked_proxy_state(proxy_id, owner, role)
     }

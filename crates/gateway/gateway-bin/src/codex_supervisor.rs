@@ -1566,14 +1566,8 @@ impl CodexKernelSupervisor {
             if id.is_empty() {
                 continue;
             }
-            // Skip remote cluster slots — only local slots live in the local shared daemon.
-            if vm
-                .get("node_id")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty())
-            {
-                continue;
-            }
+            // Control plane shared daemon serves both local and remote Codex slots
+            // (placement.mjs:66-68); each slot dials out via its own proxy_url.
             if let Err(e) = self.ensure_per_slot_stopped_before_shared(id).await {
                 warn!(vm_id = %id, error = %e, "skipping codex slot during shared reconcile due to residual per-slot kernel");
                 continue;

@@ -133,6 +133,16 @@ pub trait CreateEnv: Send + Sync {
         display_name: Option<&str>,
         created_at: &str,
     ) -> Option<(String, f64)>;
+    /// `slotRegistry.ensureSlot({ rawId, provider, ... })` → `(slot_code, slot_seq)`.
+    fn ensure_slot_with_provider(
+        &self,
+        id: &str,
+        _provider: &str,
+        display_name: Option<&str>,
+        created_at: &str,
+    ) -> Option<(String, f64)> {
+        self.ensure_slot(id, display_name, created_at)
+    }
     /// Proxy row for a picked exit: `Some(true)` usable, `Some(false)` disabled /
     /// dead / blocked / full, `None` missing or not bindable by this owner.
     fn picked_proxy_state(&self, proxy_id: &str, owner: Option<&str>, role: &str) -> Option<bool>;
@@ -240,30 +250,45 @@ impl BodyFactory<'_> {
         let start_now = body.get("start") != Some(&JsValue::Bool(false))
             && body.get("auto_start") != Some(&JsValue::Bool(false))
             && body.get("status").and_then(JsValue::as_str) != Some("stopped");
-        if normalize_vm_kind(&JsValue::Object(body.clone())) == VmKind::Codex {
-            return Err(bad(400, "invalid_runtime_type", "Codex/GPT 槽位已不再支持"));
-        }
+        let codex_create = normalize_vm_kind(&JsValue::Object(body.clone())) == VmKind::Codex;
         let vm_cfg = normalize_vm_config(self.routing.get("vm"));
-        let default_runtime = self
-            .defaults
-            .runtime
-            .clone()
-            .unwrap_or_else(|| vm_cfg.default_runtime.clone());
+        let default_runtime = if codex_create {
+            if body.get("node_id").is_some_and(JsValue::truthy) {
+                "docker".to_string()
+            } else {
+                "host".to_string()
+            }
+        } else {
+            self.defaults
+                .runtime
+                .clone()
+                .unwrap_or_else(|| vm_cfg.default_runtime.clone())
+        };
         let runtime = match body.get("runtime_type") {
             None | Some(JsValue::Null) => default_runtime.clone(),
             Some(JsValue::String(s)) if s.is_empty() => default_runtime.clone(),
             Some(v) => {
                 let k = js_trim(&v.to_js_string()).to_lowercase();
-                if k != "docker" && k != "kvm" {
+                let allowed = if codex_create {
+                    k == "host" || k == "docker" || k == "kvm"
+                } else {
+                    k == "docker" || k == "kvm"
+                };
+                if !allowed {
                     return Err(bad(
                         400,
                         "invalid_runtime_type",
-                        "runtime_type 必须是 docker 或 kvm",
+                        if codex_create {
+                            "runtime_type 必须是 host、docker 或 kvm"
+                        } else {
+                            "runtime_type 必须是 docker 或 kvm"
+                        },
                     ));
                 }
                 k
             }
         };
+        let host_codex = codex_create && runtime == "host";
         let explicit_kernel = normalize_os_kernel(
             &body
                 .get("kernel")
@@ -271,19 +296,33 @@ impl BodyFactory<'_> {
                 .map(JsValue::to_js_string)
                 .unwrap_or_default(),
         );
-        let want_kernel = if !explicit_kernel.is_empty() {
-            explicit_kernel
-        } else if let Some(k) = self.defaults.kernel.clone().filter(|k| !k.is_empty()) {
-            k
+        let want_kernel = if host_codex {
+            String::new()
+        } else if !explicit_kernel.is_empty() {
+            explicit_kernel.clone()
+        } else if !codex_create {
+            if let Some(k) = self.defaults.kernel.clone().filter(|k| !k.is_empty()) {
+                k
+            } else {
+                kernel_for_index(idx).to_string()
+            }
         } else {
             kernel_for_index(idx).to_string()
         };
-        let crag_debian13 = is_crag_debian13_kernel(&want_kernel);
+        let crag_debian13 = !host_codex && is_crag_debian13_kernel(&want_kernel);
+        if codex_create && (crag_debian13 || is_crag_debian13_kernel(&explicit_kernel)) {
+            return Err(bad(
+                400,
+                "invalid_create_dataplane",
+                "crag-debian13 仅支持 Anthropic CRAG 槽位",
+            ));
+        }
         if has(body, "dataplane")
-            && !matches!(
-                body.get("dataplane").and_then(JsValue::as_str),
-                Some("wrap" | "crag")
-            )
+            && (codex_create
+                || !matches!(
+                    body.get("dataplane").and_then(JsValue::as_str),
+                    Some("wrap" | "crag")
+                ))
         {
             return Err(bad(
                 400,
@@ -291,7 +330,9 @@ impl BodyFactory<'_> {
                 "仅 Anthropic 支持选择 cli-node 或 CRAG 推理内核",
             ));
         }
-        let dataplane = if crag_debian13 {
+        let dataplane = if codex_create {
+            String::new()
+        } else if crag_debian13 {
             "crag".to_string()
         } else {
             body.get("dataplane")
@@ -299,16 +340,24 @@ impl BodyFactory<'_> {
                 .unwrap_or("wrap")
                 .to_string()
         };
-        let crag_selected = dataplane == "crag";
-        let machine =
-            resolve_machine_spec(&vm_cfg, body.get("machine"), &runtime, self.env.random())
-                .map_err(|e| bad(400, "invalid_machine", &e.0))?;
-        // Cluster placement (S10): explicit `node_id` runs cluster preflight.
-        let node_id = body
-            .get("node_id")
-            .filter(|v| v.truthy())
-            .map(|v| js_trim(&v.to_js_string()).to_string())
-            .filter(|s| !s.is_empty());
+        let crag_selected = !codex_create && dataplane == "crag";
+        let machine = if host_codex {
+            None
+        } else {
+            Some(
+                resolve_machine_spec(&vm_cfg, body.get("machine"), &runtime, self.env.random())
+                    .map_err(|e| bad(400, "invalid_machine", &e.0))?,
+            )
+        };
+        // Cluster placement (S10): explicit `node_id` runs cluster preflight (host Codex stays local).
+        let node_id = if host_codex {
+            None
+        } else {
+            body.get("node_id")
+                .filter(|v| v.truthy())
+                .map(|v| js_trim(&v.to_js_string()).to_string())
+                .filter(|s| !s.is_empty())
+        };
         let crag_supported = if let Some(ref nid) = node_id {
             if role != "admin" {
                 return Err(bad(
@@ -332,7 +381,7 @@ impl BodyFactory<'_> {
                 "此机器不支持 CRAG，只安装标准内核",
             ));
         }
-        let preinstall_both = crag_supported;
+        let preinstall_both = !codex_create && crag_supported;
         let mut picked = body
             .get("proxy_id")
             .and_then(JsValue::as_str)
@@ -412,26 +461,30 @@ impl BodyFactory<'_> {
                 crate::slot_code::parse_vm_display_name(body.get("name").unwrap_or(&JsValue::Null))
                     .map_err(|m| bad(400, "invalid_name", m))?;
         }
-        let mut probe = JsObject::new();
-        probe.set("id", id);
-        if let Some(ref nid) = node_id {
-            probe.set("node_id", nid.as_str());
-        }
-        probe.set("kernel", want_kernel.as_str());
-        probe.set("timezone", tz.as_str());
-        probe.set("locale", locale.as_str());
-        probe.set("runtime", JsObject::new().with("type", runtime.as_str()));
-        let generated = self.env.computer_pack(&probe, live).map_err(|(c, m)| {
-            bad(
-                400,
-                if c.is_empty() {
-                    "computer_create_failed"
-                } else {
-                    &c
-                },
-                &m,
-            )
-        })?;
+        let generated = if host_codex {
+            None
+        } else {
+            let mut probe = JsObject::new();
+            probe.set("id", id);
+            if let Some(ref nid) = node_id {
+                probe.set("node_id", nid.as_str());
+            }
+            probe.set("kernel", want_kernel.as_str());
+            probe.set("timezone", tz.as_str());
+            probe.set("locale", locale.as_str());
+            probe.set("runtime", JsObject::new().with("type", runtime.as_str()));
+            Some(self.env.computer_pack(&probe, live).map_err(|(c, m)| {
+                bad(
+                    400,
+                    if c.is_empty() {
+                        "computer_create_failed"
+                    } else {
+                        &c
+                    },
+                    &m,
+                )
+            })?)
+        };
         // The record, key for key in Node's order.
         let mut vm = JsObject::new();
         vm.set("id", id);
@@ -448,7 +501,14 @@ impl BodyFactory<'_> {
                 .unwrap_or_else(|| JsValue::from("stopped"))
         };
         vm.set("status", status);
-        vm.set("kernel", want_kernel.as_str());
+        vm.set(
+            "kernel",
+            if host_codex {
+                JsValue::Null
+            } else {
+                JsValue::from(want_kernel.as_str())
+            },
+        );
         vm.set(
             "timezone",
             if tz.is_empty() {
@@ -464,7 +524,8 @@ impl BodyFactory<'_> {
         vm.set(
             "locale",
             generated
-                .get("locale")
+                .as_ref()
+                .and_then(|g| g.get("locale"))
                 .filter(|v| v.truthy())
                 .cloned()
                 .unwrap_or_else(|| JsValue::from(locale.as_str())),
@@ -477,15 +538,20 @@ impl BodyFactory<'_> {
                 .cloned()
                 .unwrap_or(JsValue::Null),
         );
-        let pretty = os_spec(&want_kernel)
-            .map(|s| s.pretty)
-            .unwrap_or(&want_kernel);
+        let default_note = if host_codex {
+            "OpenAI Codex · Host Rust Kernel".to_string()
+        } else {
+            let pretty = os_spec(&want_kernel)
+                .map(|s| s.pretty)
+                .unwrap_or(&want_kernel);
+            format!("{pretty} · Go slot worker")
+        };
         vm.set(
             "note",
             body.get("note")
                 .filter(|v| v.truthy())
                 .cloned()
-                .unwrap_or_else(|| JsValue::from(format!("{pretty} · Go slot worker"))),
+                .unwrap_or_else(|| JsValue::from(default_note)),
         );
         vm.set("proxy", JsValue::Null);
         // `Math.max(1, Math.min(100, Number(body.weight ?? 10)))` (NaN stays NaN → null).
@@ -506,11 +572,15 @@ impl BodyFactory<'_> {
         policy.set("inflight", 0.0);
         vm.set("policy", policy);
         vm.set("claude", JsObject::new());
-        vm.set("machine_profile_opt_in", true);
-        vm.set(
-            "fingerprint",
-            super::remove::apply_generated_fingerprint(&JsObject::new(), &generated),
-        );
+        if !codex_create && runtime != "kvm" {
+            vm.set("machine_profile_opt_in", true);
+        }
+        if let Some(ref g) = generated {
+            vm.set(
+                "fingerprint",
+                super::remove::apply_generated_fingerprint(&JsObject::new(), g),
+            );
+        }
         vm.set("stats", JsObject::new());
         vm.set("created_at", now_iso.as_str());
         vm.set("updated_at", now_iso.as_str());
@@ -525,7 +595,10 @@ impl BodyFactory<'_> {
             "proxy_cli_enabled",
             body.get("proxy_cli_enabled") == Some(&JsValue::Bool(true)),
         );
-        if runtime != "kvm" && role == "admin" && body.get("desktop") == Some(&JsValue::Bool(true))
+        if !codex_create
+            && runtime != "kvm"
+            && role == "admin"
+            && body.get("desktop") == Some(&JsValue::Bool(true))
         {
             vm.set("desktop", JsObject::new().with("enabled", true));
         }
@@ -537,7 +610,9 @@ impl BodyFactory<'_> {
             == Some(&JsValue::Bool(true));
         vm.set("seed_policy", standard_seed_policy(telemetry_default));
         vm.set("runtime", JsObject::new().with("type", runtime.as_str()));
-        vm.set("machine", machine);
+        if let Some(m) = machine {
+            vm.set("machine", m);
+        }
         if role == "user" {
             let o = owner_of(
                 self.caller
@@ -567,10 +642,15 @@ impl BodyFactory<'_> {
         if let Some(t) = &self.caller.integration_token_id {
             vm.set("integration_token_id", t.as_str());
         }
-        // stampVmKind(vm, body) → Claude.
-        vm.set("platform", "anthropic");
-        vm.set("family", "claude");
-        vm.set("dataplane", dataplane.as_str());
+        if codex_create {
+            vm.set("platform", "openai");
+            vm.set("family", "codex");
+        } else {
+            // stampVmKind(vm, body) → Claude.
+            vm.set("platform", "anthropic");
+            vm.set("family", "claude");
+            vm.set("dataplane", dataplane.as_str());
+        }
         if crag_selected {
             vm.set("crag_kernel_version", "v2");
             // Do not publish a running record before the selected CRAG has passed licensing.
@@ -578,6 +658,7 @@ impl BodyFactory<'_> {
         }
         let has_conc = has(body, "max_concurrency") || has(body, "maxConcurrency");
         let has_rpm = has(body, "max_rpm") || has(body, "maxRpm") || has(body, "rpm_limit");
+        let has_sessions = has(body, "max_sessions");
         let raw_conc = if has(body, "max_concurrency") {
             body.get("max_concurrency")
         } else {
@@ -590,52 +671,119 @@ impl BodyFactory<'_> {
         } else {
             body.get("rpm_limit")
         };
+        let raw_sessions = body.get("max_sessions");
         let invalid = |v: Option<&JsValue>, min: f64, max: f64| {
             !matches!(v, Some(JsValue::Null)) && !strict_int(v, min, max)
         };
-        if (has_conc && invalid(raw_conc, 0.0, 256.0))
-            || (has_rpm && invalid(raw_rpm, 0.0, 1e6))
-            || has(body, "max_sessions")
-        {
-            return Err(bad(
-                400,
-                "invalid_create_schedule",
-                "Claude scheduling values are invalid or unsupported",
-            ));
-        }
-        let conc_default = crate::engine::js_number(
-            self.routing
-                .get("concurrency")
-                .and_then(|c| c.get("default_max_per_account"))
-                .filter(|v| !v.is_null())
-                .or(Some(&JsValue::Number(2.0))),
-        );
-        let rpm_default = crate::engine::js_number(
-            self.routing
-                .get("concurrency")
-                .and_then(|c| c.get("default_max_rpm"))
-                .filter(|v| !v.is_null())
-                .or(Some(&JsValue::Number(0.0))),
-        );
-        if let Some(JsValue::Object(p)) = vm.get_mut("policy") {
-            p.set(
-                "maxConcurrency",
-                if has_conc {
-                    raw_conc.cloned().unwrap_or(JsValue::Null)
-                } else {
-                    JsValue::Number(conc_default)
-                },
+        if codex_create {
+            if (has_conc && invalid(raw_conc, 1.0, 256.0))
+                || (has_rpm && invalid(raw_rpm, 0.0, 1e6))
+                || (has_sessions && invalid(raw_sessions, 0.0, 256.0))
+            {
+                return Err(bad(
+                    400,
+                    "invalid_create_schedule",
+                    "OpenAI scheduling values must be finite integers in range",
+                ));
+            }
+            let codex_q = self.routing.get("codex").and_then(|c| c.get("quota"));
+            let conc_default = crate::engine::js_number(
+                codex_q
+                    .and_then(|q| q.get("max_concurrency"))
+                    .filter(|v| !v.is_null())
+                    .or(Some(&JsValue::Number(2.0))),
             );
-            p.set("concurrencyOverride", has_conc);
-            p.set(
-                "maxRpm",
-                if has_rpm {
-                    raw_rpm.cloned().unwrap_or(JsValue::Null)
-                } else {
-                    JsValue::Number(rpm_default)
-                },
+            let rpm_default = crate::engine::js_number(
+                codex_q
+                    .and_then(|q| q.get("max_rpm"))
+                    .filter(|v| !v.is_null())
+                    .or(Some(&JsValue::Number(0.0))),
             );
-            p.set("rpmOverride", has_rpm);
+            let sess_default = crate::engine::js_number(
+                codex_q
+                    .and_then(|q| q.get("max_sessions"))
+                    .filter(|v| !v.is_null())
+                    .or(Some(&JsValue::Number(0.0))),
+            );
+            let conc_explicit = has_conc && !matches!(raw_conc, Some(JsValue::Null));
+            let rpm_explicit = has_rpm && !matches!(raw_rpm, Some(JsValue::Null));
+            let sess_explicit = has_sessions && !matches!(raw_sessions, Some(JsValue::Null));
+            if let Some(JsValue::Object(p)) = vm.get_mut("policy") {
+                p.set(
+                    "maxConcurrency",
+                    if conc_explicit {
+                        raw_conc.cloned().unwrap_or(JsValue::Number(conc_default))
+                    } else {
+                        JsValue::Number(conc_default)
+                    },
+                );
+                p.set("concurrencyOverride", conc_explicit);
+                p.set(
+                    "maxRpm",
+                    if rpm_explicit {
+                        raw_rpm.cloned().unwrap_or(JsValue::Number(rpm_default))
+                    } else {
+                        JsValue::Number(rpm_default)
+                    },
+                );
+                p.set("rpmOverride", rpm_explicit);
+                p.set(
+                    "maxSessions",
+                    if sess_explicit {
+                        raw_sessions
+                            .cloned()
+                            .unwrap_or(JsValue::Number(sess_default))
+                    } else {
+                        JsValue::Number(sess_default)
+                    },
+                );
+                p.set("sessionsOverride", sess_explicit);
+            }
+        } else {
+            if (has_conc && invalid(raw_conc, 0.0, 256.0))
+                || (has_rpm && invalid(raw_rpm, 0.0, 1e6))
+                || has_sessions
+            {
+                return Err(bad(
+                    400,
+                    "invalid_create_schedule",
+                    "Claude scheduling values are invalid or unsupported",
+                ));
+            }
+            let conc_default = crate::engine::js_number(
+                self.routing
+                    .get("concurrency")
+                    .and_then(|c| c.get("default_max_per_account"))
+                    .filter(|v| !v.is_null())
+                    .or(Some(&JsValue::Number(2.0))),
+            );
+            let rpm_default = crate::engine::js_number(
+                self.routing
+                    .get("concurrency")
+                    .and_then(|c| c.get("default_max_rpm"))
+                    .filter(|v| !v.is_null())
+                    .or(Some(&JsValue::Number(0.0))),
+            );
+            if let Some(JsValue::Object(p)) = vm.get_mut("policy") {
+                p.set(
+                    "maxConcurrency",
+                    if has_conc {
+                        raw_conc.cloned().unwrap_or(JsValue::Null)
+                    } else {
+                        JsValue::Number(conc_default)
+                    },
+                );
+                p.set("concurrencyOverride", has_conc);
+                p.set(
+                    "maxRpm",
+                    if has_rpm {
+                        raw_rpm.cloned().unwrap_or(JsValue::Null)
+                    } else {
+                        JsValue::Number(rpm_default)
+                    },
+                );
+                p.set("rpmOverride", has_rpm);
+            }
         }
         if preinstall_both {
             self.env.preflight_kernels(&vm).map_err(|c| {
@@ -651,7 +799,11 @@ impl BodyFactory<'_> {
             })?;
         }
         let display = explicit_name.then(|| label.clone());
-        if let Some((code, seq)) = self.env.ensure_slot(id, display.as_deref(), &now_iso) {
+        let create_provider = if codex_create { "openai" } else { "anthropic" };
+        if let Some((code, seq)) =
+            self.env
+                .ensure_slot_with_provider(id, create_provider, display.as_deref(), &now_iso)
+        {
             vm.set("slot_code", code);
             vm.set("slot_seq", seq);
         }
@@ -659,7 +811,8 @@ impl BodyFactory<'_> {
             || start_now
             || !picked.is_empty();
         let machine_id = generated
-            .get("guest_machine_id")
+            .as_ref()
+            .and_then(|g| g.get("guest_machine_id"))
             .filter(|v| v.truthy())
             .map(JsValue::to_js_string);
         Ok(BuiltRecord {
@@ -789,13 +942,6 @@ impl SlotLifecycle {
         };
         let live = self.live_records();
         let built = factory.build(&id, idx, &live).await?;
-        if is_codex_vm(&JsValue::Object(built.record.clone())) {
-            return Err(StepError::new(
-                400,
-                "invalid_runtime_type",
-                "Codex/GPT 槽位已不再支持",
-            ));
-        }
         if let Err(e) = self.write(&id, &built.record).await {
             // Roll back: no record, no exit, id free again.
             let _ = std::fs::remove_file(self.deps.store.record_path(&id));
@@ -1167,5 +1313,85 @@ mod remote_placement_tests {
         let err = factory.build("vm-04", 4, &[]).await.unwrap_err();
         assert_eq!(err.status, 409);
         assert_eq!(err.code, "placement_preflight_failed");
+    }
+
+    #[tokio::test]
+    async fn codex_remote_docker_create_sets_openai_and_node_id() {
+        let env = StubEnv {
+            preflight_ok: true,
+            local_kvm_called: AtomicBool::new(false),
+        };
+        let mut body = JsObject::new();
+        body.set("platform", "openai");
+        body.set("node_id", "node-dmit");
+        body.set("runtime_type", "docker");
+        body.set("start", false);
+        let factory = BodyFactory {
+            body,
+            routing: JsValue::Object(JsObject::new()),
+            caller: Caller {
+                role: "admin".into(),
+                ..Caller::default()
+            },
+            env: &env,
+            now_ms: 1_700_000_000_000,
+            defaults: CreateDefaults::default(),
+        };
+        let built = factory.build("vm-05", 5, &[]).await.expect("codex remote build");
+        assert_eq!(
+            built.record.get("platform").and_then(JsValue::as_str),
+            Some("openai")
+        );
+        assert_eq!(
+            built.record.get("family").and_then(JsValue::as_str),
+            Some("codex")
+        );
+        assert_eq!(
+            built.record.get("node_id").and_then(JsValue::as_str),
+            Some("node-dmit")
+        );
+        assert_eq!(
+            built
+                .record
+                .get("runtime")
+                .and_then(|r| r.get("type"))
+                .and_then(JsValue::as_str),
+            Some("docker")
+        );
+        assert!(!built.preinstall_both);
+    }
+
+    #[tokio::test]
+    async fn codex_local_host_create_skips_container_machine_and_node_id() {
+        let env = StubEnv {
+            preflight_ok: true,
+            local_kvm_called: AtomicBool::new(false),
+        };
+        let mut body = JsObject::new();
+        body.set("platform", "openai");
+        body.set("start", false);
+        let factory = BodyFactory {
+            body,
+            routing: JsValue::Object(JsObject::new()),
+            caller: Caller {
+                role: "admin".into(),
+                ..Caller::default()
+            },
+            env: &env,
+            now_ms: 1_700_000_000_000,
+            defaults: CreateDefaults::default(),
+        };
+        let built = factory.build("vm-06", 6, &[]).await.expect("codex host build");
+        assert_eq!(
+            built
+                .record
+                .get("runtime")
+                .and_then(|r| r.get("type"))
+                .and_then(JsValue::as_str),
+            Some("host")
+        );
+        assert!(built.record.get("node_id").is_none());
+        assert!(built.record.get("machine").is_none());
+        assert!(matches!(built.record.get("kernel"), Some(JsValue::Null)));
     }
 }
