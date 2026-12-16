@@ -13,7 +13,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use vm2_slot::jscompat_local::json::JsObject;
-use vm2_slot::lifecycle::create::CreateEnv;
+use vm2_slot::lifecycle::StepError;
+use vm2_slot::lifecycle::create::{CreateEnv, NodePreflightOutcome};
 use vm2_slot::machine_spec::MachineRandom;
 
 /// `{ ok, accel, error }`.
@@ -270,6 +271,16 @@ pub type EnsureSlotFn =
     Arc<dyn Fn(&str, Option<&str>, &str) -> Option<(String, f64)> + Send + Sync>;
 /// A pool row by id (snapshot view).
 pub type ProxyRowFn = Arc<dyn Fn(&str) -> Option<Value> + Send + Sync>;
+/// Remote node placement preflight (`preflightNode(nodeId, { kernel, runtime })`).
+pub type PreflightNodeFn = Arc<
+    dyn Fn(String, String, String) -> BoxFut<'static, Result<NodePreflightOutcome, StepError>>
+        + Send
+        + Sync,
+>;
+/// Resolve a node-local egress proxy id (`proxyPool.resolveLocalTarget(proxyId, nodeId)`).
+pub type ResolveLocalProxyFn = Arc<
+    dyn Fn(String, Option<String>) -> BoxFut<'static, Result<String, StepError>> + Send + Sync,
+>;
 
 /// The create route's host checks.
 pub struct HostCreateEnv {
@@ -285,6 +296,10 @@ pub struct HostCreateEnv {
     /// `bound_claude_count` / `bind_limit` / `blocked_reason`).
     pub proxy_row: ProxyRowFn,
     pub random: Arc<dyn MachineRandom + Send + Sync>,
+    /// Cluster preflight hook (S10). When `None`, remote placement returns `cluster_unavailable`.
+    pub preflight_node: Option<PreflightNodeFn>,
+    /// Node-local egress resolver (S10).
+    pub resolve_local_proxy: Option<ResolveLocalProxyFn>,
 }
 
 /// `canBindProxyToVm(proxy, { owner_user_id }, { role })` (admin/resource-owner.mjs:199).
@@ -311,6 +326,47 @@ impl CreateEnv for HostCreateEnv {
 
     fn local_crag_supported(&self) -> bool {
         self.crag_supported
+    }
+
+    fn preflight_node<'a>(
+        &'a self,
+        node_id: &'a str,
+        kernel: &'a str,
+        runtime: &'a str,
+    ) -> BoxFut<'a, Result<NodePreflightOutcome, StepError>> {
+        let Some(f) = self.preflight_node.clone() else {
+            return Box::pin(async {
+                Err(StepError::new(503, "cluster_unavailable", "集群未初始化"))
+            });
+        };
+        let nid = node_id.to_owned();
+        let k = kernel.to_owned();
+        let rt = runtime.to_owned();
+        Box::pin(async move { f(nid, k, rt).await })
+    }
+
+    fn resolve_local_proxy<'a>(
+        &'a self,
+        proxy_id: &'a str,
+        node_id: Option<&'a str>,
+    ) -> BoxFut<'a, Result<String, StepError>> {
+        if let Some(f) = self.resolve_local_proxy.clone() {
+            let pid = proxy_id.to_owned();
+            let nid = node_id.map(str::to_owned);
+            return Box::pin(async move { f(pid, nid).await });
+        }
+        let is_local = node_id.is_none();
+        Box::pin(async move {
+            if is_local {
+                Ok(vm2_slot::naming::LOCAL_EGRESS_ID.to_string())
+            } else {
+                Err(StepError::new(
+                    409,
+                    "local_proxy_node_mismatch",
+                    "本机直连出口只能绑定到对应节点",
+                ))
+            }
+        })
     }
 
     /// `preflightFreshClaudeKernels(projectRoot, vm)` (vm-recreate.mjs:121).

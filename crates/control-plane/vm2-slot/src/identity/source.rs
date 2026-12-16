@@ -274,6 +274,24 @@ impl CreateEnv for IdentityCreateEnv {
         self.host.local_crag_supported()
     }
 
+    fn preflight_node<'a>(
+        &'a self,
+        node_id: &'a str,
+        kernel: &'a str,
+        runtime: &'a str,
+    ) -> BoxFut<'a, Result<crate::lifecycle::create::NodePreflightOutcome, crate::lifecycle::StepError>>
+    {
+        self.host.preflight_node(node_id, kernel, runtime)
+    }
+
+    fn resolve_local_proxy<'a>(
+        &'a self,
+        proxy_id: &'a str,
+        node_id: Option<&'a str>,
+    ) -> BoxFut<'a, Result<String, crate::lifecycle::StepError>> {
+        self.host.resolve_local_proxy(proxy_id, node_id)
+    }
+
     fn preflight_kernels(&self, vm: &JsObject) -> Result<(), String> {
         self.host.preflight_kernels(vm)
     }

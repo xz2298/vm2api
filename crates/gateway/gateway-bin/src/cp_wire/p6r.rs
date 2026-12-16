@@ -1655,6 +1655,11 @@ impl P6Runtime {
         };
         let store_e = i.store.clone();
         let proxies_c = i.slots.proxies.clone();
+        let proxies_local = i.slots.proxies.clone();
+        let cluster_pf = i.slots.cluster.clone();
+        let images_pf = i.slots.images.clone();
+        let routing_pf = host.routing.clone();
+        let default_allow_tcg = i.slots.allow_tcg;
         let create_host = Arc::new(vm2_hostports::create_env::HostCreateEnv {
             kvm: host.kvm_probe.clone(),
             routing: host.routing.clone(),
@@ -1671,6 +1676,93 @@ impl P6Runtime {
                     .map(|r| val(&r))
             }),
             random: Arc::new(vm2_slot::machine_spec::SystemRandom),
+            preflight_node: Some(Arc::new(move |node_id: String, kernel: String, runtime: String| {
+                let cluster = cluster_pf.clone();
+                let images = images_pf.clone();
+                let routing = routing_pf.clone();
+                Box::pin(async move {
+                    let _ = cluster
+                        .repo
+                        .get(&node_id)
+                        .await
+                        .map_err(|e| {
+                            vm2_slot::lifecycle::StepError::new(e.status, &e.code, &e.message)
+                        })?
+                        .ok_or_else(|| {
+                            vm2_slot::lifecycle::StepError::new(404, "node_not_found", "节点不存在")
+                        })?;
+                    let platform = cluster
+                        .repo
+                        .platform(&node_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
+                    let allow_tcg = (routing)()
+                        .get("vm")
+                        .and_then(|v| v.get("allow_tcg"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(default_allow_tcg);
+                    let image_ref = images
+                        .spec(&kernel, &runtime)
+                        .map(|s| s.reference)
+                        .map_err(|e| e.message);
+                    let input = vm2_cluster::preflight::PreflightInput {
+                        runtime_kvm: runtime == "kvm",
+                        image_ref,
+                        slot_memory: "4g",
+                        allow_tcg,
+                        arches: vm2_cluster::preflight::AMD64,
+                    };
+                    let pf = vm2_cluster::preflight::preflight_node(&cluster, &node_id, &input).await;
+                    if pf.get("ok").and_then(Value::as_bool) != Some(true) {
+                        let detail = pf
+                            .get("checks")
+                            .and_then(Value::as_array)
+                            .and_then(|arr| {
+                                arr.iter().find(|c| {
+                                    c.get("ok").and_then(Value::as_bool) == Some(false)
+                                        && c.get("level").and_then(Value::as_str) != Some("warn")
+                                })
+                            })
+                            .and_then(|c| c.get("message").and_then(Value::as_str))
+                            .unwrap_or("目标节点预检未通过");
+                        return Err(vm2_slot::lifecycle::StepError::new(
+                            409,
+                            "placement_preflight_failed",
+                            detail,
+                        ));
+                    }
+                    let arch_ok = pf
+                        .get("checks")
+                        .and_then(Value::as_array)
+                        .is_some_and(|arr| {
+                            arr.iter().any(|c| {
+                                c.get("id").and_then(Value::as_str) == Some("arch")
+                                    && c.get("ok").and_then(Value::as_bool) == Some(true)
+                            })
+                        });
+                    Ok(vm2_slot::lifecycle::create::NodePreflightOutcome {
+                        crag_supported: platform != "darwin" && arch_ok,
+                    })
+                })
+            })),
+            resolve_local_proxy: Some(Arc::new(move |proxy_id: String, node_id: Option<String>| {
+                let proxies = proxies_local.clone();
+                Box::pin(async move {
+                    let mut ctl = proxies.ctl.lock().await;
+                    ctl.pool
+                        .pool
+                        .resolve_local_target(&proxy_id, node_id.as_deref())
+                        .map_err(|_| {
+                            vm2_slot::lifecycle::StepError::new(
+                                409,
+                                "local_proxy_node_mismatch",
+                                "本机直连出口只能绑定到对应节点",
+                            )
+                        })
+                })
+            })),
         });
         let create_env = Arc::new(vm2_slot::identity::source::IdentityCreateEnv {
             identity: i.slots.identity.clone(),

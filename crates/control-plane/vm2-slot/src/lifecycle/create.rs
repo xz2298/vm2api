@@ -77,12 +77,46 @@ pub struct CreateSpec {
     pub bind_subscription: bool,
 }
 
+/// Result of preflighting a remote cluster node for slot placement.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NodePreflightOutcome {
+    pub crag_supported: bool,
+}
+
 /// Host checks, identity and registry the record assembly needs (vm2d glue).
 pub trait CreateEnv: Send + Sync {
     /// `probeLocalKvm({ routing })` → `Err(message)` when KVM is unusable.
     fn probe_kvm<'a>(&'a self) -> BoxFut<'a, Result<(), String>>;
     /// `process.platform === 'linux' && cragTargetArch(project) === 'amd64'`.
     fn local_crag_supported(&self) -> bool;
+    /// `preflightNode(nodeId, { kernel, runtime })` for remote cluster placement.
+    fn preflight_node<'a>(
+        &'a self,
+        _node_id: &'a str,
+        _kernel: &'a str,
+        _runtime: &'a str,
+    ) -> BoxFut<'a, Result<NodePreflightOutcome, StepError>> {
+        Box::pin(async { Err(bad(503, "cluster_unavailable", "集群未初始化")) })
+    }
+    /// `proxyPool.resolveLocalTarget(proxyId, nodeId)` for node-local egress picks.
+    fn resolve_local_proxy<'a>(
+        &'a self,
+        _proxy_id: &'a str,
+        node_id: Option<&'a str>,
+    ) -> BoxFut<'a, Result<String, StepError>> {
+        let is_local = node_id.is_none();
+        Box::pin(async move {
+            if is_local {
+                Ok(crate::naming::LOCAL_EGRESS_ID.to_string())
+            } else {
+                Err(bad(
+                    409,
+                    "local_proxy_node_mismatch",
+                    "本机直连出口只能绑定到对应节点",
+                ))
+            }
+        })
+    }
     /// `preflightFreshClaudeKernels(project, vm)` → `Err(code)`.
     fn preflight_kernels(&self, vm: &JsObject) -> Result<(), String>;
     /// `assignComputerFingerprint(project, {id, kernel, timezone, locale, runtime}, {taken})`
@@ -269,8 +303,13 @@ impl BodyFactory<'_> {
         let machine =
             resolve_machine_spec(&vm_cfg, body.get("machine"), &runtime, self.env.random())
                 .map_err(|e| bad(400, "invalid_machine", &e.0))?;
-        // Cluster placement (S10): `node_id` / auto placement are not available here.
-        if body.get("node_id").is_some_and(JsValue::truthy) {
+        // Cluster placement (S10): explicit `node_id` runs cluster preflight.
+        let node_id = body
+            .get("node_id")
+            .filter(|v| v.truthy())
+            .map(|v| js_trim(&v.to_js_string()).to_string())
+            .filter(|s| !s.is_empty());
+        let crag_supported = if let Some(ref nid) = node_id {
             if role != "admin" {
                 return Err(bad(
                     403,
@@ -278,9 +317,14 @@ impl BodyFactory<'_> {
                     "只有管理员可以把虚拟机放到集群节点",
                 ));
             }
-            return Err(bad(503, "cluster_unavailable", "集群未初始化"));
-        }
-        let crag_supported = self.env.local_crag_supported();
+            let pf = self
+                .env
+                .preflight_node(nid, &want_kernel, &runtime)
+                .await?;
+            pf.crag_supported
+        } else {
+            self.env.local_crag_supported()
+        };
         if crag_selected && !crag_supported {
             return Err(bad(
                 409,
@@ -295,8 +339,10 @@ impl BodyFactory<'_> {
             .map(|s| js_trim(s).to_string())
             .unwrap_or_default();
         if !picked.is_empty() && is_local_egress_id(&picked) {
-            // Local egress on the control plane: the generic id is this host's row.
-            picked = crate::naming::LOCAL_EGRESS_ID.to_string();
+            picked = self
+                .env
+                .resolve_local_proxy(&picked, node_id.as_deref())
+                .await?;
         }
         if !picked.is_empty() {
             let owner = if role == "user" {
@@ -324,7 +370,7 @@ impl BodyFactory<'_> {
                 Some(true) => {}
             }
         }
-        if runtime == "kvm" {
+        if runtime == "kvm" && node_id.is_none() {
             if let Err(e) = self.env.probe_kvm().await {
                 return Err(bad(
                     409,
@@ -368,6 +414,9 @@ impl BodyFactory<'_> {
         }
         let mut probe = JsObject::new();
         probe.set("id", id);
+        if let Some(ref nid) = node_id {
+            probe.set("node_id", nid.as_str());
+        }
         probe.set("kernel", want_kernel.as_str());
         probe.set("timezone", tz.as_str());
         probe.set("locale", locale.as_str());
@@ -387,6 +436,9 @@ impl BodyFactory<'_> {
         let mut vm = JsObject::new();
         vm.set("id", id);
         vm.set("name", label.as_str());
+        if let Some(ref nid) = node_id {
+            vm.set("node_id", nid.as_str());
+        }
         let status = if start_now {
             JsValue::from("running")
         } else {
@@ -952,5 +1004,168 @@ fn merge_spec(spec: &CreateSpec, built: &BuiltRecord) -> AfterWrite {
         preinstall_both: built.preinstall_both,
         bind_subscription: built.bind_subscription || spec.bind_subscription,
         activate: built.activate,
+    }
+}
+
+#[cfg(test)]
+mod remote_placement_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct StubEnv {
+        preflight_ok: bool,
+        local_kvm_called: AtomicBool,
+    }
+
+    impl CreateEnv for StubEnv {
+        fn probe_kvm<'a>(&'a self) -> BoxFut<'a, Result<(), String>> {
+            self.local_kvm_called.store(true, Ordering::SeqCst);
+            Box::pin(async { Err("local kvm should not be probed for remote nodes".into()) })
+        }
+        fn local_crag_supported(&self) -> bool {
+            false
+        }
+        fn preflight_node<'a>(
+            &'a self,
+            node_id: &'a str,
+            _kernel: &'a str,
+            _runtime: &'a str,
+        ) -> BoxFut<'a, Result<NodePreflightOutcome, StepError>> {
+            let ok = self.preflight_ok;
+            let nid = node_id.to_owned();
+            Box::pin(async move {
+                if ok && nid == "node-dmit" {
+                    Ok(NodePreflightOutcome {
+                        crag_supported: true,
+                    })
+                } else {
+                    Err(StepError::new(
+                        409,
+                        "placement_preflight_failed",
+                        "目标节点预检未通过",
+                    ))
+                }
+            })
+        }
+        fn resolve_local_proxy<'a>(
+            &'a self,
+            _proxy_id: &'a str,
+            node_id: Option<&'a str>,
+        ) -> BoxFut<'a, Result<String, StepError>> {
+            let resolved = node_id
+                .map(|n| format!("px-local-{n}"))
+                .unwrap_or_else(|| crate::naming::LOCAL_EGRESS_ID.to_string());
+            Box::pin(async move { Ok(resolved) })
+        }
+        fn preflight_kernels(&self, _vm: &JsObject) -> Result<(), String> {
+            Ok(())
+        }
+        fn computer_pack(
+            &self,
+            _probe: &JsObject,
+            _live: &[JsObject],
+        ) -> Result<JsObject, (String, String)> {
+            let mut o = JsObject::new();
+            o.set("locale", "en_US.UTF-8");
+            Ok(o)
+        }
+        fn ensure_slot(
+            &self,
+            _id: &str,
+            _display_name: Option<&str>,
+            _created_at: &str,
+        ) -> Option<(String, f64)> {
+            Some(("S01".into(), 1.0))
+        }
+        fn picked_proxy_state(
+            &self,
+            _proxy_id: &str,
+            _owner: Option<&str>,
+            _role: &str,
+        ) -> Option<bool> {
+            Some(true)
+        }
+        fn random(&self) -> &dyn MachineRandom {
+            &crate::machine_spec::SystemRandom
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_remote_create_sets_node_id_and_skips_local_kvm_probe() {
+        let env = StubEnv {
+            preflight_ok: true,
+            local_kvm_called: AtomicBool::new(false),
+        };
+        let mut body = JsObject::new();
+        body.set("node_id", "node-dmit");
+        body.set("runtime_type", "kvm");
+        body.set("start", false);
+        body.set("proxy_id", "px-local");
+        let factory = BodyFactory {
+            body,
+            routing: JsValue::Object(JsObject::new()),
+            caller: Caller {
+                role: "admin".into(),
+                ..Caller::default()
+            },
+            env: &env,
+            now_ms: 1_700_000_000_000,
+            defaults: CreateDefaults::default(),
+        };
+        let built = factory.build("vm-04", 4, &[]).await.expect("remote build");
+        assert_eq!(
+            built.record.get("node_id").and_then(JsValue::as_str),
+            Some("node-dmit")
+        );
+        assert_eq!(built.picked_proxy.as_deref(), Some("px-local-node-dmit"));
+        assert!(!env.local_kvm_called.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn non_admin_remote_create_is_forbidden() {
+        let env = StubEnv {
+            preflight_ok: true,
+            local_kvm_called: AtomicBool::new(false),
+        };
+        let mut body = JsObject::new();
+        body.set("node_id", "node-dmit");
+        let factory = BodyFactory {
+            body,
+            routing: JsValue::Object(JsObject::new()),
+            caller: Caller {
+                role: "user".into(),
+                ..Caller::default()
+            },
+            env: &env,
+            now_ms: 1_700_000_000_000,
+            defaults: CreateDefaults::default(),
+        };
+        let err = factory.build("vm-04", 4, &[]).await.unwrap_err();
+        assert_eq!(err.status, 403);
+        assert_eq!(err.code, "placement_forbidden");
+    }
+
+    #[tokio::test]
+    async fn remote_create_propagates_preflight_failure() {
+        let env = StubEnv {
+            preflight_ok: false,
+            local_kvm_called: AtomicBool::new(false),
+        };
+        let mut body = JsObject::new();
+        body.set("node_id", "node-dmit");
+        let factory = BodyFactory {
+            body,
+            routing: JsValue::Object(JsObject::new()),
+            caller: Caller {
+                role: "admin".into(),
+                ..Caller::default()
+            },
+            env: &env,
+            now_ms: 1_700_000_000_000,
+            defaults: CreateDefaults::default(),
+        };
+        let err = factory.build("vm-04", 4, &[]).await.unwrap_err();
+        assert_eq!(err.status, 409);
+        assert_eq!(err.code, "placement_preflight_failed");
     }
 }
