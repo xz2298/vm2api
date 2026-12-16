@@ -13,7 +13,7 @@ die() {
 }
 
 usage() {
-  printf '%s\n' "usage: vm2api-ssh-key add <id> | pubkey <id> | remove <id> | list" >&2
+  printf '%s\n' "usage: vm2api-ssh-key add <id> | import <id> <key-file> | pubkey <id> | remove <id> | list" >&2
   exit 2
 }
 
@@ -42,6 +42,9 @@ case "$cmd" in
   add|pubkey|remove)
     [ "$#" -eq 2 ] || usage
     ;;
+  import)
+    [ "$#" -eq 3 ] || usage
+    ;;
   *)
     usage
     ;;
@@ -67,6 +70,36 @@ case "$cmd" in
     printf 'ssh_key_id: %s\n' "$id" >&2
     printf 'socket: %s/%s.sock\n' "$PROXY_DIR" "$id" >&2
     printf '%s\n' "append this line to ~/.ssh/authorized_keys on the VPS:" >&2
+    cat -- "$pub"
+    ;;
+  import)
+    src="$3"
+    if [ -e "$key" ] || [ -L "$key" ] || [ -e "$pub" ] || [ -L "$pub" ]; then
+      die "key '$id' already exists; refusing to overwrite"
+    fi
+    [ -f "$src" ] && [ -r "$src" ] || die "source key file '$src' not found or not readable"
+    tmp_key="$KEY_DIR/.import.$id.$$"
+    tmp_pub="$tmp_key.pub"
+    trap 'rm -f -- "$tmp_key" "$tmp_pub"' EXIT HUP INT TERM
+    install -o "$SVC_USER" -g "$SVC_USER" -m 0600 -- "$src" "$tmp_key" \
+      || die "failed to copy key file into $KEY_DIR"
+    if ! runuser -u "$SVC_USER" -- env SSH_ASKPASS_REQUIRE=never ssh-keygen -y -P '' -f "$tmp_key" </dev/null > "$tmp_pub" 2>/dev/null; then
+      die "failed to read public key from '$src' (invalid key format or encrypted with a passphrase; remove passphrase on a copy first)"
+    fi
+    if [ "$(grep -c '^[^[:space:]]' "$tmp_pub" || true)" -ne 1 ]; then
+      die "imported key file '$src' must contain exactly one valid SSH private key"
+    fi
+    chown "$SVC_USER:$SVC_USER" "$tmp_pub"
+    chmod 0644 "$tmp_pub"
+    mv -f -- "$tmp_key" "$key"
+    mv -f -- "$tmp_pub" "$pub"
+    trap - EXIT HUP INT TERM
+    systemctl enable --now "vm2api-ssh-agent@$id.service" "vm2api-ssh-proxy@$id.socket" \
+      || die "failed to start units for '$id'; see: journalctl -u vm2api-ssh-agent@$id.service"
+    [ -S "$PROXY_DIR/$id.sock" ] || die "proxy socket $PROXY_DIR/$id.sock missing"
+    printf 'ssh_key_id: %s\n' "$id" >&2
+    printf 'socket: %s/%s.sock\n' "$PROXY_DIR" "$id" >&2
+    printf '%s\n' "imported public key:" >&2
     cat -- "$pub"
     ;;
   pubkey)

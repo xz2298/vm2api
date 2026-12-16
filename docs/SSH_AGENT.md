@@ -78,6 +78,7 @@ from="控制面公网IP",no-agent-forwarding,no-X11-forwarding ssh-ed25519 AAAA.
 其他命令：
 
 ```bash
+sudo vm2api-ssh-key import vps-tokyo-1 /path/to/fixed_key  # 导入已有无口令固定私钥文件（不覆盖已有 id）
 sudo vm2api-ssh-key list                 # 列出 id
 sudo vm2api-ssh-key pubkey vps-tokyo-1   # 再次输出公钥
 sudo vm2api-ssh-key remove vps-tokyo-1   # 交互确认后停掉单元并删除 key
