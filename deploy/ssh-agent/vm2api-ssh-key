@@ -83,9 +83,25 @@ case "$cmd" in
     trap 'rm -f -- "$tmp_key" "$tmp_pub"' EXIT HUP INT TERM
     install -o "$SVC_USER" -g "$SVC_USER" -m 0600 -- "$src" "$tmp_key" \
       || die "failed to copy key file into $KEY_DIR"
-    if ! runuser -u "$SVC_USER" -- env SSH_ASKPASS_REQUIRE=never ssh-keygen -y -P '' -f "$tmp_key" </dev/null > "$tmp_pub" 2>/dev/null; then
-      die "failed to read public key from '$src' (invalid key format or encrypted with a passphrase; remove passphrase on a copy first)"
+    # Ensure trailing newline on the isolated copy (common cause of OpenSSH "invalid format")
+    if [ -s "$tmp_key" ] && [ "$(tail -c 1 "$tmp_key" | wc -l)" -eq 0 ]; then
+      printf '\n' >> "$tmp_key"
     fi
+    err_file="$tmp_key.err"
+    trap 'rm -f -- "$tmp_key" "$tmp_pub" "$err_file"' EXIT HUP INT TERM
+    if ! runuser -u "$SVC_USER" -- env SSH_ASKPASS_REQUIRE=never ssh-keygen -y -P '' -f "$tmp_key" </dev/null > "$tmp_pub" 2>"$err_file"; then
+      if grep -qi 'passphrase' "$err_file" && [ -r /dev/tty ]; then
+        printf '%s\n' "vm2api-ssh-key: key requires a passphrase; enter it below to unlock ONLY the isolated copy (original '$src' is untouched):" >/dev/tty
+        runuser -u "$SVC_USER" -- ssh-keygen -p -N '' -f "$tmp_key" </dev/tty >/dev/tty \
+          || die "failed to unlock isolated key copy"
+        runuser -u "$SVC_USER" -- env SSH_ASKPASS_REQUIRE=never ssh-keygen -y -P '' -f "$tmp_key" </dev/null > "$tmp_pub" 2>"$err_file" \
+          || die "failed to read public key after unlock: $(tr '\r\n' ' ' < "$err_file")"
+      else
+        reason=$(tr '\r\n' ' ' < "$err_file")
+        die "failed to read public key from '$src': ${reason:-invalid key format}"
+      fi
+    fi
+    rm -f -- "$err_file"
     if [ "$(grep -c '^[^[:space:]]' "$tmp_pub" || true)" -ne 1 ]; then
       die "imported key file '$src' must contain exactly one valid SSH private key"
     fi
