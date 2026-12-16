@@ -436,5 +436,10 @@ fn credw_handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
             "/api/panel/vms/:id/reset-fingerprint",
             post(credw::fingerprint::reset_fingerprint),
         ),
+        (
+            Method::Post,
+            "/api/panel/vms/:id/fingerprint/reset",
+            post(credw::fingerprint::reset_codex_fingerprint),
+        ),
     ]
 }

@@ -626,6 +626,14 @@ async fn detail_inner(
                 svc.data.detail_inputs(std::slice::from_ref(r), bypass),
                 svc.data.detail_facts(&id, r, bypass)
             );
+            if facts.computer_profile.is_none() && super::summary::is_codex_vm_val(r) {
+                if let Some(lc) = svc.lifecycle.as_ref() {
+                    facts.computer_profile = super::credw::fingerprint::read_codex_computer_profile(
+                        lc.deps.store.project_root(),
+                        &id,
+                    );
+                }
+            }
             // PANELSLOT: the usage-log reads need the matched account (billing scope).
             let scope = super::detail::detail_billing_scope(
                 r,

@@ -30,6 +30,8 @@ pub struct DetailFacts {
     pub usage_stats: Value,
     /// `requestLog.costBetween(...)` rows for the last closed 5h / 7d windows.
     pub prev_window_costs: Map<String, Value>,
+    /// Sanitized native Codex computer profile (`data/computers/<id>`).
+    pub computer_profile: Option<Value>,
 }
 
 /// PANELSLOT: what `buildAccountBilling` hands `requestLog` (panel-api.mjs:1340-1347 → :3787):
@@ -101,6 +103,7 @@ fn detail_summary(
         },
         supplier_tag: Some(facts.supplier_tag.clone().filter(|v| truthy(Some(v)))),
         slot_identity: Some(facts.slot_identity.clone().filter(|v| truthy(Some(v)))),
+        computer_profile: facts.computer_profile.clone(),
     };
     let summary = enrich_vm_with(&summary_raw, inputs, role, now, &ex);
     let accounts = inputs

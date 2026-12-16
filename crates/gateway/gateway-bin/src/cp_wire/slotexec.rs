@@ -827,8 +827,94 @@ impl SlotRuntime for EngineSlotRuntime {
                     "kin-gateway: host plane not attached",
                 ));
             };
+            let v = val(vm);
+            let js = JsValue::Object(vm.clone());
+            if vm2_slot::kind::is_codex_vm(&js)
+                && vm2_slot::kind::runtime_kind(&js) == vm2_slot::kind::RuntimeKind::Host
+            {
+                let id = v.get("id").and_then(Value::as_str).unwrap_or("").trim().to_owned();
+                if !id.is_empty() {
+                    let project_root = self.project_root.to_string_lossy().to_string();
+                    let out_dir = format!("{}/data/computers/{id}", project_root.trim_end_matches('/'));
+                    if vm2_slot::identity::unified::read_computer_profile(&out_dir).is_none() {
+                        let ip = v
+                            .pointer("/proxy/geo/ip")
+                            .and_then(Value::as_str)
+                            .or_else(|| v.pointer("/runtime/ip").and_then(Value::as_str))
+                            .or_else(|| v.get("ip").and_then(Value::as_str))
+                            .map(str::to_owned);
+                        let proxy_geo = v
+                            .pointer("/proxy/geo")
+                            .filter(|x| x.is_object())
+                            .map(from_serde);
+                        let explicit_geo = v
+                            .get("timezone")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|t| from_serde(&json!({ "timezone": t })));
+                        let args = vm2_slot::identity::native::CreateIdentityArgs {
+                            env_id: id.clone(),
+                            out_dir: out_dir.clone(),
+                            provider: Some(JsValue::from("codex")),
+                            platform: Some(JsValue::from("linux")),
+                            runtime: Some(JsValue::from("host")),
+                            bound_ip: ip.clone().map(JsValue::from),
+                            request_ip: ip.map(JsValue::from),
+                            proxy_geo,
+                            explicit_geo,
+                            fingerprint_rev: Some(JsValue::Number(1.0)),
+                            force: Some(JsValue::Bool(true)),
+                            ..Default::default()
+                        };
+                        let now_iso = vm2_jscompat::time::now_iso();
+                        let root_clone = project_root.clone();
+                        let generated = tokio::task::spawn_blocking(move || {
+                            let env = vm2_slot::env::SlotEnv::from_process();
+                            let tool = vm2_slot::identity::computer::KinComputer::from_env(
+                                &env,
+                                &root_clone,
+                            );
+                            let random = vm2_slot::machine_spec::SystemRandom;
+                            let ce = vm2_slot::identity::computer::ComputerEnv {
+                                tool: &tool,
+                                random: &random,
+                                env: &env,
+                                cpuinfo_path: "/proc/cpuinfo",
+                            };
+                            vm2_slot::identity::native::create_unified_computer_identity(
+                                &args, &ce, &now_iso,
+                            )
+                        })
+                        .await;
+                        if let Ok(Ok(ident)) = generated {
+                            if let Some(inst) = ident
+                                .get("profile")
+                                .and_then(|p| p.get("device"))
+                                .and_then(|d| d.get("installation_id"))
+                                .and_then(JsValue::as_str)
+                                .map(str::to_owned)
+                            {
+                                let store = vm2_slot::vm_file::VmStore::new(
+                                    project_root,
+                                    Arc::new(vm2_slot::util::SystemClock),
+                                );
+                                let _ = store.patch(&id, |rec| {
+                                    rec.set("device_id", inst.as_str());
+                                    let mut codex_obj = match rec.get("codex") {
+                                        Some(JsValue::Object(o)) => o.clone(),
+                                        _ => vm2_slot::jscompat_local::json::JsObject::new(),
+                                    };
+                                    codex_obj.set("installation_id", inst.as_str());
+                                    rec.set("codex", codex_obj);
+                                    vm2_slot::vm_file::Patch::Mutated
+                                });
+                            }
+                        }
+                    }
+                }
+            }
             host.exec_deps
-                .seed_fresh_home(&val(vm), preinstall_both)
+                .seed_fresh_home(&v, preinstall_both)
                 .map_err(|(code, msg)| StepError::new(500, &code, &msg))
         })
     }

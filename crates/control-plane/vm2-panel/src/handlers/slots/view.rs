@@ -1283,6 +1283,8 @@ pub struct DetailExtras {
     pub supplier_tag: Option<Option<Value>>,
     /// `slotRegistry.resolveSlotIdentity(id)` (detail) instead of the prefetched identity.
     pub slot_identity: Option<Option<Value>>,
+    /// Sanitized native Codex computer profile (`data/computers/<id>`).
+    pub computer_profile: Option<Value>,
 }
 
 pub fn enrich_vm_with(
@@ -2420,7 +2422,13 @@ pub fn enrich_vm_with(
     .set("near_limit", near_limit)
     .set("fingerprint", or_null(&[v.get("fingerprint")]))
     .set("physical_features", public_physical_features(&v))
-    .set("computer_profile", Value::Null)
+    .set(
+        "computer_profile",
+        ex.computer_profile
+            .clone()
+            .or_else(|| v.get("computer_profile").cloned())
+            .unwrap_or(Value::Null),
+    )
     .set("runtime", or_null(&[v.get("runtime")]))
     .set(
         "ip",
